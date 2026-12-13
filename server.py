@@ -1926,7 +1926,9 @@ def service_status(unit: str) -> dict[str, Any]:
     }
 
 
-def _process_snapshot(pid: int, control_group: str) -> dict[str, Any]:
+def _process_snapshot(
+    pid: int, control_group: str, *, system_metadata: bool = False,
+) -> dict[str, Any]:
     """Read all same-UID members of one service cgroup without argv or mutation authority."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         raise ValueError("pid must be a positive integer")
@@ -1952,12 +1954,39 @@ def _process_snapshot(pid: int, control_group: str) -> dict[str, Any]:
     same_uid_rows = [row for row in cgroup_rows if row["uid"] == os.getuid()]
     root = next((row for row in same_uid_rows if row["pid"] == pid), None)
     complete = source_complete and parse_complete and uid_complete and root is not None
+    # Positive resource attribution is separate from the stricter same-UID
+    # process/identity contract. Never read a foreign process's argv or /proc
+    # identity files, and never infer completeness from what ps can see.
+    resource_observation = None
+    if (
+        system_metadata
+        and source_complete
+        and parse_complete
+        and not uid_complete
+        and _normalize_cgroup(control_group) != "/"
+        and any(row["pid"] == pid for row in cgroup_rows)
+    ):
+        ranked = sorted(cgroup_rows, key=lambda row: (-row["cpu_percent"], row["pid"]))
+        resource_observation = {
+            "scope": "positive_visible_system_service_cgroup_metadata",
+            "observed_process_count": len(ranked),
+            "listed_count": min(len(ranked), 16),
+            "list_truncated": len(ranked) > 16,
+            "cpu_percent_basis": "process_lifetime_average",
+            "negative_claim_supported": False,
+            "identity_authority": False,
+            "processes": [
+                {key: row[key] for key in ("pid", "uid", "comm", "rss_kib", "cpu_percent")}
+                for row in ranked[:16]
+            ],
+        }
     return {
         "root_pid": pid,
         "scope": "service_cgroup_same_uid_all_members",
         "uid": os.getuid(),
         "control_group": _normalize_cgroup(control_group),
         "processes": same_uid_rows if complete else [],
+        "process_resource_observation": resource_observation,
         "source_returncode": table["returncode"],
         "source_truncated": table["stdout_truncated"],
         "parse_complete": parse_complete,
@@ -2001,7 +2030,12 @@ def service_runtime(unit: str) -> dict[str, Any]:
         "complete": False,
     }
     if main_pid > 0 and control_group:
-        process_observation = _process_snapshot(main_pid, control_group)
+        process_observation = _process_snapshot(
+            main_pid, control_group,
+            system_metadata=(
+                status_complete and active_state == "active" and status.get("scope") == "system"
+            ),
+        )
         if not process_observation["complete"]:
             missing.append("process_tree")
 
@@ -2072,6 +2106,7 @@ def service_runtime(unit: str) -> dict[str, Any]:
         "main_pid": main_pid,
         "control_group": _normalize_cgroup(control_group) if control_group else None,
         "processes": process_observation.get("processes", []),
+        "process_resource_observation": process_observation.get("process_resource_observation"),
         "runtime_identity": runtime_identity,
         "listeners": listeners,
         "listener_scope": "tcp_udp_positive_cgroup_evidence",
