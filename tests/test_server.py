@@ -1101,6 +1101,86 @@ def test_process_reader_fails_closed_on_foreign_uid_cgroup_member(monkeypatch: p
     assert result["uid_complete"] is False
     assert result["complete"] is False
     assert result["processes"] == []
+    assert result["process_resource_observation"] is None
+
+
+def test_system_service_positive_foreign_uid_metadata_preserves_identity_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own_uid = server.os.getuid()
+    group = "/system.slice/netdata.service"
+    foreign = own_uid + 1
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "/usr/bin/systemctl":
+            stdout = (
+                _missing_system_service_show_fixture()
+                if "--user" in argv
+                else _complete_service_show_fixture(main_pid=100, control_group=group)
+            )
+        elif argv[0] == "/usr/bin/ps":
+            stdout = (
+                f"100 1 {foreign} S 60 512 1.0 netdata 0::{group}\n"
+                f"101 100 {foreign} S 40 256 3.0 collector 0::{group}/child\n"
+                f"102 100 {foreign} S 40 256 99.0 unrelated 0::{group}-other\n"
+            )
+        elif argv[0] == "/usr/bin/ss":
+            stdout = f"tcp LISTEN 0 128 127.0.0.1:19999 0.0.0.0:* cgroup:{group}\n"
+        else:
+            raise AssertionError(argv)
+        return {
+            "returncode": 0, "stdout": stdout, "stderr": "",
+            "stdout_truncated": False, "stderr_truncated": False, "rows_intact": True,
+        }
+
+    def no_identity(*args, **kwargs):
+        raise AssertionError("foreign UID must not authorize identity reads")
+
+    monkeypatch.setattr(server, "_run", fake_run)
+    monkeypatch.setattr(server, "_runtime_identity_observation", no_identity)
+    runtime = server.service_runtime("netdata.service")
+    assert runtime["service_scope"] == "system"
+    assert runtime["processes"] == []
+    assert runtime["complete"] is False
+    assert runtime["runtime_identity"]["identity_complete"] is False
+    observation = runtime["process_resource_observation"]
+    assert observation["observed_process_count"] == 2
+    assert observation["negative_claim_supported"] is False
+    assert observation["identity_authority"] is False
+    assert [row["pid"] for row in observation["processes"]] == [101, 100]
+    assert set(observation["processes"][0]) == {"pid", "uid", "comm", "rss_kib", "cpu_percent"}
+
+
+def test_positive_metadata_requires_bound_main_pid_and_intact_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    foreign = server.os.getuid() + 1
+    group = "/system.slice/netdata.service"
+    result = {
+        "returncode": 0, "stdout": f"100 1 {foreign} S 10 512 0.0 netdata 0::{group}\n",
+        "stderr": "", "stdout_truncated": False, "stderr_truncated": False, "rows_intact": True,
+    }
+    monkeypatch.setattr(server, "_run", lambda *args, **kwargs: result)
+    assert server._process_snapshot(101, group, system_metadata=True)["process_resource_observation"] is None
+    assert server._process_snapshot(100, "/", system_metadata=True)["process_resource_observation"] is None
+    assert server._process_snapshot(100, group)["process_resource_observation"] is None
+    result["stdout_truncated"] = True
+    assert server._process_snapshot(100, group, system_metadata=True)["process_resource_observation"] is None
+
+
+def test_positive_metadata_is_bounded_and_ranked(monkeypatch: pytest.MonkeyPatch) -> None:
+    foreign = server.os.getuid() + 1
+    group = "/system.slice/netdata.service"
+    monkeypatch.setattr(server, "_run", lambda *args, **kwargs: {
+        "returncode": 0, "stdout": "".join(
+            f"{100+i} 1 {foreign} S 10 512 {i}.0 worker 0::{group}\n" for i in range(20)
+        ), "stderr": "", "stdout_truncated": False, "stderr_truncated": False, "rows_intact": True,
+    })
+    observation = server._process_snapshot(100, group, system_metadata=True)["process_resource_observation"]
+    assert observation["observed_process_count"] == 20
+    assert observation["listed_count"] == 16
+    assert observation["list_truncated"] is True
+    assert [row["pid"] for row in observation["processes"]] == list(range(119, 103, -1))
 
 
 def test_process_reader_marks_unparseable_rows_incomplete(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1610,6 +1690,8 @@ def test_service_runtime_correlates_a_secret_shaped_unit_across_ps_and_ss(
             stdout = absent
         return server.subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
+    # This fixture tests redaction, not the host-dependent NixOS path resolver.
+    monkeypatch.setattr(server, "_trusted_read_executable", lambda requested: requested)
     monkeypatch.setattr(server.subprocess, "run", lambda *a, **k: fake_run(a[0], **k))
     result = server.service_runtime(unit)
 
