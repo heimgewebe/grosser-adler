@@ -16,3 +16,14 @@ The central finding store is append-only history. The external inbox target is a
 Adler runs its own MCP process, its own tool catalogue and its own tunnel path. The Grabowski MCP is not an observation backend for Adler; Git, GitHub, user-systemd and bounded process/socket observations are read from their responsible primary interfaces instead of trusting another operator's summary of itself.
 
 The HTTP MCP transport binds only to `127.0.0.1`; external reachability is delegated to the dedicated tunnel client. Tunnel credentials and GitHub credentials are separate secret domains. `GROSSER_ADLER_GITHUB_TOKEN` is forwarded only to the exact GitHub CLI subprocess as `GH_TOKEN`; Git, systemd, process and socket subprocesses do not receive it. On native NixOS, the missing `/usr/bin/gh` (and only the specific missing read-tool binaries for `ps`, `ss`, and `journalctl`) can resolve through root-managed `/run/current-system/sw/bin` only when the executable resolves into immutable `/nix/store`. No general shell or writer fallback is permitted. Without dedicated credentials, GitHub CLI calls still fail closed. For publicly readable pull requests only, the observer may instead use bounded unauthenticated HTTPS reads from GitHub's fixed REST API for PR metadata, paginated reviews, comments, and commit checks. API errors, private repositories, rate limits, malformed responses, missing or truncated pages do not count as complete evidence. This anonymous read is not a dedicated GitHub identity; configured credentials continue to use the scoped GitHub CLI subprocess. All returned content remains subject to the central output redaction.
+
+### Optional local incident evidence
+
+The existing service log read may consult only the fixed local incident recorder file
+`/var/lib/heim-pc/incidents/incidents.json` under the observer's current permissions.
+The source must be a root-owned regular file with one link, no group or world write
+access and no final symlink. Restrict results to the exact validated unit and manager
+(system UID 0 or the observer's own user manager). With a collected unit, return no
+events when multiple managers match. Project only typed identifiers, timestamps,
+manager, bounded result class and optional preceding sample age. No raw incident
+payload, command, memory contents, arbitrary file selector or additional privileges.

@@ -27,3 +27,11 @@
 9. Gleichnamige User- und System-Units werden gemeinsam beobachtet. `active` und `reloading` gelten als laufend; konkurrierende `activating`-/`deactivating`-Zustände bleiben mehrdeutig. Genau ein laufender Scope gewinnt nur ohne konkurrierenden Übergang; sonst darf nur genau eine geladene Unit gewählt werden. Mehrdeutigkeit bleibt fail-closed.
 10. Operatoraussagen sind Claims, keine Primärevidenz. Runtime-Identität wird nicht aus Grabowski-Status oder Chatprosa übernommen; installierte Release-Metadaten dürfen einen prozessgebundenen `release_id` corroborieren, aber ein darin genannter `repo_head` wird ohne unabhängige Commit-Primärevidenz nicht als verifiziert ausgegeben.
 11. Unabhängige Beobachtung ist kein unabhängiges fachliches Urteil; same-turn Adler zählt nie als Independent Decision Review.
+
+## Dienstdiagnose und historische Ausfälle
+
+`service_runtime.evidence_by_claim` trennt Dienstzustand, Prozessbaum derselben UID, positive Ressourcenbeobachtungen, prozessgebundene Release-ID, Revision und positive Listenerbefunde. Ein vollständiger Prozessbefund verifiziert keine Revision. Bei lückenhafter Prozesssicht bleiben einzelne Ressourcenbeobachtungen nutzbar.
+
+`service_logs.incident_history` ist unabhängig von der Vollständigkeit des Journals. Die optionale lokale Incident-Datei (Schema 1, maximal 512 Ereignisse und bestehendes JSON-Bytelimit) liefert bis zu drei jüngste Ausfälle des exakten Unit-Namens. Auch eine inzwischen verschwundene Unit kann so zugeordnet werden, sofern der historische Manager eindeutig ist. Boot- und Ereignis-ID sowie Zeitstempel dienen der Korrelation. Ein bestätigter vorausgehender Speicherbefund bis 120 Sekunden liefert nur sein Alter. Er belegt keine Ursache.
+
+`source_missing`, `access_denied`, `unusable_source`, `unresolved_scope` und `no_retained_match` unterscheiden Leselücken von einer erfolglosen Suche im begrenzten Bestand. Keiner dieser Zustände schließt frühere Fehler aus.
