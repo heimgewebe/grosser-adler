@@ -2140,6 +2140,30 @@ def service_runtime(unit: str) -> dict[str, Any]:
 _INCIDENT_SOURCE = Path("/var/lib/heim-pc/incidents/incidents.json")
 
 
+def _incident_owner_view() -> int:
+    """Use projected ownership only inside the protected recorder tree."""
+    if not _host_root_uid_unmapped_in_userns():
+        return 0
+    # In a singleton user namespace the overflow UID cannot distinguish
+    # root from other unmapped owners. Trust placement, not that number alone.
+    for parent in reversed(_INCIDENT_SOURCE.parents):
+        info = parent.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode) or info.st_uid != 65534
+            or info.st_mode & 0o022 or os.access(parent, os.W_OK)
+            or not (os.statvfs(parent).f_flag & os.ST_RDONLY)
+        ):
+            raise RuntimeError("untrusted recorder directory")
+    info = _INCIDENT_SOURCE.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o640
+        or os.access(_INCIDENT_SOURCE, os.W_OK)
+        or not (os.statvfs(_INCIDENT_SOURCE).f_flag & os.ST_RDONLY)
+    ):
+        raise RuntimeError("untrusted recorder projection")
+    return 65534
+
+
 def _incident_history(unit: str, status: dict[str, Any]) -> dict[str, Any]:
     """Project recorded failures, never infer current state from history."""
     base = {
@@ -2155,7 +2179,9 @@ def _incident_history(unit: str, status: dict[str, Any]) -> dict[str, Any]:
     if scope not in _SYSTEMD_SCOPES and not status.get("scope_absent"):
         return {**base, "state": "unresolved_scope"}
     try:
-        doc, _ = _read_json_file_no_symlink_with_sha256(_INCIDENT_SOURCE, owner_uid=0)
+        owner = _incident_owner_view()
+        doc, _ = _read_json_file_no_symlink_with_sha256(_INCIDENT_SOURCE, owner_uid=owner)
+        base["ownership_view"] = "host_root" if owner == 0 else "protected_unmapped_owner"
         rows = doc.get("events")
         if (
             type(doc.get("schema_version")) is not int or doc["schema_version"] != 1

@@ -21,8 +21,13 @@ The HTTP MCP transport binds only to `127.0.0.1`; external reachability is deleg
 
 The existing service log read may consult only the fixed local incident recorder file
 `/var/lib/heim-pc/incidents/incidents.json` under the observer's current permissions.
-The source must be a root-owned regular file with one link, no group or world write
-access and no final symlink. Restrict results to the exact validated unit and manager
+The producer writes a root-owned regular file with one link and no group or world
+write access. On the host the reader requires UID 0. In the exact single-UID
+systemd namespace, foreign owners are indistinguishable. Report this separately as
+`protected_unmapped_owner`. Require the overflow UID, a read-only mount and no
+observer write access throughout the fixed path, mode 0640 for the file, and only
+real directories without group or world write access. Reject symlinks.
+Restrict results to the exact validated unit and manager
 (system UID 0 or the observer's own user manager). With a collected unit, return no
 events when multiple managers match. Project only typed identifiers, timestamps,
 manager, bounded result class and optional preceding sample age. No raw incident
