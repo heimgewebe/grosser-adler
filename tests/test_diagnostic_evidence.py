@@ -1,6 +1,8 @@
 """Independent positive evidence and historical scope boundaries."""
 
 import os
+import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +11,11 @@ import server
 
 UNIT = "demo.service"
 ABSENT = {"scope": None, "scope_absent": True, "observation_complete": True}
+
+
+@pytest.fixture(autouse=True)
+def host_view(monkeypatch):
+    monkeypatch.setattr(server, "_host_root_uid_unmapped_in_userns", lambda: False)
 
 
 def event(n=1, **fields):
@@ -128,3 +135,47 @@ def test_claims_are_independent(monkeypatch, complete):
     assert claims["process_tree"] == ("observed_same_uid" if complete else "unknown")
     assert claims["listeners"] == ("positive_only" if complete else "unknown")
     assert not report["listener_negative_claim_supported"]
+
+
+@pytest.mark.parametrize("fault", [
+    None, "directory_mode", "directory_owner", "link", "write", "mount", "file_mode",
+])
+def test_namespace_requires_protected_chain(monkeypatch, fault):
+    assert server._incident_owner_view() == 0
+    path = server._INCIDENT_SOURCE
+
+    def metadata(p):
+        if p == path:
+            mode = stat.S_IFREG | (0o644 if fault == "file_mode" else 0o640)
+        elif p == path.parent:
+            mode = stat.S_IFDIR | 0o750
+        else:
+            mode = stat.S_IFDIR | 0o755
+        owner = 65534
+        if p == path.parents[1]:
+            if fault == "directory_mode":
+                mode |= 0o020
+            if fault == "directory_owner":
+                owner = 1000
+            if fault == "link":
+                mode = stat.S_IFLNK | 0o777
+        return SimpleNamespace(st_uid=owner, st_mode=mode)
+
+    def read(path, *, owner_uid):
+        assert owner_uid == 65534 and fault is None
+        return {"schema_version": 1, "events": [event()]}, "unused"
+
+    with monkeypatch.context() as m:
+        m.setattr(server, "_host_root_uid_unmapped_in_userns", lambda: True)
+        m.setattr(server.Path, "lstat", metadata)
+        m.setattr(os, "statvfs", lambda p: SimpleNamespace(
+            f_flag=0 if fault == "mount" and p == path else os.ST_RDONLY,
+        ))
+        m.setattr(os, "access", lambda p, flags: fault == "write" and p == path.parent)
+        m.setattr(server, "_read_json_file_no_symlink_with_sha256", read)
+        hist = server._incident_history(UNIT, ABSENT)
+    if fault:
+        assert hist["state"] == "unusable_source" and not hist["events"]
+    else:
+        assert hist["ownership_view"] == "protected_unmapped_owner"
+        assert hist["state"] == "retained"
