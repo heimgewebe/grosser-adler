@@ -2113,6 +2113,23 @@ def service_runtime(unit: str) -> dict[str, Any]:
         "listener_observation_complete": listener_observation_complete,
         "listener_unattributed_source_lines": unattributed_socket_lines,
         "listener_negative_claim_supported": False,
+        # Keep legacy collection completeness separate from individual claims.
+        "evidence_by_claim": {
+            "unit_state": "observed" if (
+                status_complete and active_state and status.get("scope") in _SYSTEMD_SCOPES
+            ) else "unknown",
+            "process_tree": "observed_same_uid" if process_observation.get("complete") else "unknown",
+            "resources": "positive_only" if (
+                process_observation.get("processes")
+                or (process_observation.get("process_resource_observation") or {}).get("processes")
+            ) else "unknown",
+            "release": "process_bound" if runtime_identity.get("release_id") else "unknown",
+            "revision": "observed" if (
+                runtime_identity.get("identity_complete")
+                and runtime_identity.get("source_commit_or_repo_head")
+            ) else "unknown",
+            "listeners": "positive_only" if listeners else "unknown",
+        },
         "missing_evidence": sorted(set(missing)),
         "complete": not missing,
         "does_not_establish": ["exhaustive_socket_inventory", "absence_of_other_listeners"],
@@ -2120,9 +2137,95 @@ def service_runtime(unit: str) -> dict[str, Any]:
     }
 
 
+_INCIDENT_SOURCE = Path("/var/lib/heim-pc/incidents/incidents.json")
+
+
+def _incident_history(unit: str, status: dict[str, Any]) -> dict[str, Any]:
+    """Project recorded failures, never infer current state from history."""
+    base = {
+        "source": "heim-pc-incident-recorder-v1",
+        "negative_claim_supported": False,
+        "events": [],
+    }
+    scope = status.get("scope")
+    if not status.get("observation_complete") or status.get("scope_ambiguous"):
+        return {**base, "state": "unresolved_scope"}
+    # A collected transient unit has no current scope. Keep its historical
+    # scope explicit, and never conflate two managers sharing the same name.
+    if scope not in _SYSTEMD_SCOPES and not status.get("scope_absent"):
+        return {**base, "state": "unresolved_scope"}
+    try:
+        doc, _ = _read_json_file_no_symlink_with_sha256(_INCIDENT_SOURCE, owner_uid=0)
+        rows = doc.get("events")
+        if (
+            type(doc.get("schema_version")) is not int or doc["schema_version"] != 1
+            or not isinstance(rows, list) or len(rows) > 512
+        ):
+            raise ValueError
+        matches: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError
+            if row.get("unit") != unit:
+                continue
+            manager, uid = row.get("scope"), row.get("uid")
+            if manager not in ("user", "system") or type(uid) is not int:
+                raise ValueError
+            if uid != (os.getuid() if manager == "user" else 0):
+                continue
+            if scope is not None and manager != scope:
+                continue
+            event, boot, when = row.get("event_id"), row.get("boot_id"), row.get("realtime_us")
+            if (
+                not re.fullmatch(r"[a-f0-9]{64}", event) or event in seen
+                or not re.fullmatch(r"[a-f0-9]{32}", boot)
+                or type(when) is not int or not 0 < when < 2**63
+            ):
+                raise ValueError
+            seen.add(event)
+            result = row.get("result")
+            item = {
+                "scope": manager, "event_id": event, "boot_id": boot, "realtime_us": when,
+                "result": result if result in (
+                    "exit-code", "timeout", "signal", "core-dump", "oom-kill",
+                    "resources", "start-limit-hit", "watchdog", "protocol",
+                ) else "other",
+                "preceding_memory_age_us": None,
+            }
+            # Reuse the producer's same-boot join, never substitute latest.json.
+            mem = row.get("memory_context")
+            if isinstance(mem, dict) and mem.get("status") == "preceding_sample":
+                ts, age = mem.get("sample_realtime_us"), mem.get("age_us")
+                if (
+                    type(ts) is int and type(age) is int and 0 < ts <= when
+                    and when - ts == age and age <= 120_000_000
+                    and mem.get("observation_complete") is True
+                    and mem.get("boot_id", boot) == boot
+                    and mem.get("sample_boot_id", boot) == boot
+                    and isinstance(mem.get("sample_sha256"), str)
+                    and re.fullmatch(r"[a-f0-9]{64}", mem["sample_sha256"])
+                ):
+                    item["preceding_memory_age_us"] = age
+            matches.append(item)
+    except FileNotFoundError:
+        return {**base, "state": "source_missing"}
+    except PermissionError:
+        return {**base, "state": "access_denied"}
+    except (OSError, RuntimeError, TypeError, ValueError, RecursionError):
+        return {**base, "state": "unusable_source"}
+    if len({item["scope"] for item in matches}) > 1:
+        return {**base, "state": "unresolved_scope"}
+    matches.sort(key=lambda item: (item["realtime_us"], item["event_id"]), reverse=True)
+    return {
+        **base, "state": "retained" if matches else "no_retained_match",
+        "events": matches[:3], "more_retained": len(matches) > 3,
+    }
+
+
 @mcp.tool(name="service_logs", annotations=READ_ANNOTATIONS)
 def service_logs(unit: str, lines: int = 120) -> dict[str, Any]:
-    """Read bounded recent journal lines from the same resolved systemd scope as service_status."""
+    """Read scoped journal rows and separate, bounded retained incidents for this exact unit."""
     safe_unit = _validate_unit(unit)
     if not isinstance(lines, int) or isinstance(lines, bool) or not 1 <= lines <= 500:
         raise ValueError("lines must be between 1 and 500")
@@ -2135,6 +2238,7 @@ def service_logs(unit: str, lines: int = 120) -> dict[str, Any]:
             "scope_selection_reason": status.get("scope_selection_reason"),
             "scope_ambiguous": status.get("scope_ambiguous", False),
             "logs": None,
+            "incident_history": _incident_history(safe_unit, status),
             "observation_complete": False,
             "observed_at": _utc_now(),
         }
@@ -2163,6 +2267,7 @@ def service_logs(unit: str, lines: int = 120) -> dict[str, Any]:
         "journal_diagnostics_present": diagnostics_present,
         "rows_intact": rows_intact,
         "logs": result,
+        "incident_history": _incident_history(safe_unit, status),
         "observation_complete": observation_complete,
         "observed_at": _utc_now(),
     }
@@ -2194,13 +2299,14 @@ def _contains_unicode_surrogate(value: Any) -> bool:
 
 
 def _read_json_file_no_symlink_with_sha256(
-    path: Path,
+    path: Path, *, owner_uid: int | None = None,
 ) -> tuple[dict[str, Any], str]:
+    expected_uid = os.getuid() if owner_uid is None else owner_uid
     before = path.lstat()
     if (
         stat.S_ISLNK(before.st_mode)
         or not stat.S_ISREG(before.st_mode)
-        or before.st_uid != os.getuid()
+        or before.st_uid != expected_uid
         or before.st_nlink != 1
         or stat.S_IMODE(before.st_mode) & 0o022
     ):
@@ -2918,11 +3024,17 @@ def _lane_findings_from_loaded(
 
 
 def _finding_store_name_snapshot(dir_fd: int) -> tuple[list[str], str]:
-    names = sorted(
-        name
-        for name in os.listdir(dir_fd)
-        if isinstance(name, str) and name.endswith(".json")
-    )
+    # Rewinding an existing directory stream can retain an earlier view.
+    # Reopen the locked directory itself, without resolving its path again.
+    scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        names = sorted(
+            name
+            for name in os.listdir(scan_fd)
+            if isinstance(name, str) and name.endswith(".json")
+        )
+    finally:
+        os.close(scan_fd)
     return names, _finding_store_names_sha256(names)
 
 
